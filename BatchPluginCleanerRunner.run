@@ -1,0 +1,83 @@
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+
+
+def quote_arg(value):
+    # subprocess on Windows handles argument quoting when given a list.
+    return str(value)
+
+
+def main(config_file):
+    with open(config_file, "r", encoding="utf-8") as stream:
+        cfg = json.load(stream)
+
+    log_path = cfg["log_path"]
+
+    def log(message):
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as stream:
+            stream.write(f"[{stamp}] {message}\n")
+            print(f"[{stamp}] {message}")
+
+    plugins = cfg["plugins"]
+    xedit = cfg["xedit_path"]
+    mode = cfg.get("exe_mode", "SSEEdit")
+
+    log(f"Starting batch: {len(plugins)} plugin(s)")
+    log(f"xEdit executable: {xedit}")
+    log("Runner remains alive between xEdit sessions.")
+    failed = []
+    cleaned = 0
+
+    for number, plugin in enumerate(plugins, 1):
+        log(f"[{number}/{len(plugins)}] Cleaning {plugin}")
+
+        args = [
+            f'-m:{cfg["profile_path"]}',
+            f'-p:{cfg["plugins_txt"]}',
+            f'-d:{cfg["data_path"]}',
+            f'-i:{cfg["ini_path"]}',
+            "-quickautoclean",
+            "-autoload",
+            "-autoexit",
+            plugin,
+        ]
+
+        try:
+            result = subprocess.run(
+                [xedit] + args,
+                cwd=os.path.dirname(xedit),
+                shell=False,
+                check=False,
+            )
+            if result.returncode == 0:
+                cleaned += 1
+                log(f"SUCCESS: {plugin}")
+            else:
+                failed.append(plugin)
+                log(f"FAILED: {plugin} (exit code {result.returncode})")
+        except Exception:
+            failed.append(plugin)
+            log(f"ERROR launching {plugin}:\n{traceback.format_exc()}")
+
+    log(f"Batch finished. Success: {cleaned}; failed: {len(failed)}")
+    if failed:
+        log("Failed plugins: " + ", ".join(failed))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("Batch Plugin Cleaner runner requires exactly one config-file argument.")
+        print("Usage: python BatchPluginCleanerRunner.run <config.json>")
+        sys.exit(0)
+    try:
+        sys.exit(main(sys.argv[1]))
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)

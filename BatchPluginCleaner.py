@@ -8,168 +8,111 @@
 # use at your own risk.
 # Licensed under GPL3
 
-import mobase
+import json
+import os
 import re
-from PyQt6.QtCore import Qt, QCoreApplication, pyqtSlot, pyqtSignal, QAbstractItemModel, QModelIndex
+import tempfile
+
+import mobase
+from PyQt6.QtCore import Qt, pyqtSignal, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QWidget, QCheckBox, QPushButton, QScrollArea, QListView
+from PyQt6.QtWidgets import (
+    QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QWidget,
+    QPushButton, QListView
+)
 
-class PluginSelectionLine(QWidget):
-    enableChange = pyqtSignal(bool, str)
 
-    def __init__(self, pluginName, parent=None):
-        super(PluginSelectionLine, self).__init__(parent)
-        self.__pluginName = pluginName
-        self.__checkbox = QCheckBox(pluginName, self)
-        self.__checkbox.stateChanged.connect(self.__checkboxChange)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(self.__checkbox)
-
-    def __checkboxChange(self, state):
-        self.enableChange.emit(self.__checkbox.isChecked(), self.__pluginName)
-
-    def setState(self, state):
-        if (state == True):
-            self.__checkbox.setCheckState(2)  # 2
-        else:
-            self.__checkbox.setCheckState(0)  # 0
-
-class PluginListModel(QAbstractItemModel):
+class PluginListModel(QAbstractListModel):
     def __init__(self, parent=None):
-        super(PluginListModel, self).__init__(parent)
-        self.__data = []
+        super().__init__(parent)
+        self._data = []
 
-    def flags(self, index):
-        if index.isValid():
-            return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
-
-    def index(self, row, col, parent):
-        if col == 0:
-            return self.createIndex(row, col, self.__data[row][1])
-        return QModelIndex()
-
-    def parent(self, childIndex):
-        return QModelIndex()
-
-    def rowCount(self, index):
-        return len(self.__data)
-    
-    def columnCount(self, index):
-        return 1
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._data)
 
     def data(self, index, role):
-        row = index.row()
+        if not index.isValid() or not (0 <= index.row() < len(self._data)):
+            return None
+        checked, name, priority = self._data[index.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return name
         if role == Qt.ItemDataRole.CheckStateRole:
-            if self.__data[row][0] == True:
-                return Qt.CheckState.Checked
-            else:
-                return Qt.CheckState.Unchecked
-
-        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
-            return self.__data[row][1]
-        
+            return Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         return None
 
+    def flags(self, index):
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+
     def setData(self, index, value, role):
-        if role == Qt.ItemDataRole.CheckStateRole and index.isValid():
-            inState = None
-            # I have no idea how these are supposed to be referenced. Qt.CheckState.Checked and Qt.CheckState.Unchecked are not working.
-            if value == 2:
-                inState = True
-            elif value == 0:
-                inState = False
-            
-            if (inState != None):
-                self.__data[index.row()] = (inState, self.__data[index.row()][1], self.__data[index.row()][2])
-                self.dataChanged.emit(index, index, [role])
-        
-            return True
-        
-        return False
+        if role != Qt.ItemDataRole.CheckStateRole or not index.isValid():
+            return False
+        if value not in (0, 2):
+            return False
+        checked, name, priority = self._data[index.row()]
+        self._data[index.row()] = (value == 2, name, priority)
+        self.dataChanged.emit(index, index, [role])
+        return True
 
-    def addPlugin(self, pluginName, priority, state):
-        self.__data.append((state, pluginName, priority))
+    def addPlugin(self, name, priority, checked):
+        row = len(self._data)
+        self.beginInsertRows(QModelIndex(), row, row)
+        self._data.append((checked, name, priority))
+        self.endInsertRows()
 
-    def getEnabledPlugins(self) -> set:
-        ret = set()
-        for item in self.__data:
-            if item[0] == True:
-                ret.add(item[1])
-        return ret
-
-    def deselectAll(self):
-        self.beginResetModel()
-        for i, val in enumerate(self.__data):
-            self.__data[i] = (False, val[1], val[2])
-        self.endResetModel()
-
-    def selectAll(self):
-        self.beginResetModel()
-        for i, val in enumerate(self.__data):
-            self.__data[i] = (True, val[1], val[2])
-        self.endResetModel()
-        
     def sortData(self, key):
         self.beginResetModel()
-        self.__data.sort(key=key)
+        self._data.sort(key=key)
         self.endResetModel()
+
+    def selected(self):
+        return [name for checked, name, priority in self._data if checked]
+
+    def setAll(self, checked):
+        self.beginResetModel()
+        self._data = [(checked, name, priority) for _, name, priority in self._data]
+        self.endResetModel()
+
 
 class PluginSelectWindow(QDialog):
     startAction = pyqtSignal()
-    cancelAction = pyqtSignal()
 
     def __init__(self, parent=None):
-        super(PluginSelectWindow, self).__init__(parent)
+        super().__init__(parent)
+        self.setWindowTitle("Batch Plugin Cleaner")
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
-        self.__listModel = PluginListModel()
-        self.__layout = QHBoxLayout()
-        self.__listView = QListView()
-        self.__listView.setModel(self.__listModel)
+        self.model = PluginListModel(self)
+        self.view = QListView(self)
+        self.view.setModel(self.model)
 
-        selectAllButton = QPushButton("Select All")
-        selectNoneButton = QPushButton("Select None")
-        startButton = QPushButton("Clean")
+        buttons = QWidget(self)
+        button_layout = QVBoxLayout(buttons)
+        select_all = QPushButton("Select All")
+        select_none = QPushButton("Select None")
+        clean = QPushButton("Clean")
+        button_layout.addWidget(select_all)
+        button_layout.addWidget(select_none)
+        button_layout.addWidget(clean)
+        button_layout.addStretch(1)
 
-        self.__layout.addWidget(self.__listView)
+        layout = QHBoxLayout(self)
+        layout.addWidget(self.view)
+        layout.addWidget(buttons)
 
-        buttonHolder = QWidget()
-        buttonLayout = QVBoxLayout(buttonHolder)
+        select_all.clicked.connect(lambda: self.model.setAll(True))
+        select_none.clicked.connect(lambda: self.model.setAll(False))
+        clean.clicked.connect(self.startAction.emit)
 
-        buttonLayout.addWidget(selectAllButton)
-        buttonLayout.addWidget(selectNoneButton)
-        buttonLayout.addWidget(startButton)
+    def addPlugin(self, name, priority, checked):
+        self.model.addPlugin(name, priority, checked)
 
-
-        self.__layout.addWidget(buttonHolder)
-
-        self.setLayout(self.__layout)
-
-        selectAllButton.clicked.connect(self.__selectAll)
-        selectNoneButton.clicked.connect(self.__selectNone)
-        startButton.clicked.connect(self.__startPressed)
-
-    def addPlugin(self, pluginName, priority, defaultState):
-        self.__listModel.addPlugin(pluginName, priority, defaultState)
-
-
-    def getPluginList(self):
-        return self.__listModel.getEnabledPlugins()
+    def selectedPlugins(self):
+        return self.model.selected()
 
     def sortPlugins(self, key):
-        self.__listModel.sortData(key)
+        self.model.sortData(key)
 
-    def __startPressed(self):
-        self.startAction.emit()
-
-    def __cancel(self):
-        self.cancelAction.emit()
-
-    def __selectNone(self):
-        self.__listModel.deselectAll()
-
-    def __selectAll(self):
-        self.__listModel.selectAll()
 
 class CleanerPlugin(mobase.IPluginTool):
     def __init__(self):
@@ -183,32 +126,34 @@ class CleanerPlugin(mobase.IPluginTool):
 
     def name(self):
         return "Batch Plugin Cleaner"
-        
+
     def author(self):
-        return "'bluebuiy' modified by Damo"
+        return "bluebuiy, modified by Damo"
 
     def displayName(self):
         return "Clean Plugins"
 
     def description(self):
-        return "Clean all plugins with one button. Requres SSEEdit."
+        return ("Clean all plugins with one button. Requres SSEEdit.")
 
     def version(self):
         return mobase.VersionInfo(0, 8, 0, mobase.ReleaseType.CANDIDATE)
 
     def isActive(self):
-        return self.__organizer.pluginSetting(self.name(), "enabled")
+        return self._organizer.pluginSetting(self.name(), "enabled")
 
     def tooltip(self):
         return "Clean all plugins at once"
 
     def settings(self):
         return [
-            mobase.PluginSetting("enabled", "enable this plugin", True),
+            mobase.PluginSetting("enabled", "Enable this plugin", True),
             mobase.PluginSetting("clean_cc", "Clean Creation Club plugins", True),
             mobase.PluginSetting("clean_beth", "Clean base game plugins", False),
             mobase.PluginSetting("clean_else", "Clean mod plugins", True),
             mobase.PluginSetting("sort_by_priority", "If plugins should be ordered by priority instead of alphabetically", True),
+            mobase.PluginSetting("xedit_path", "Full path to SSEEdit.exe / xEdit.exe", ""),
+            mobase.PluginSetting("python_tool", "MO2 executable name for python.exe", "Batch Cleaner Python"),
             mobase.PluginSetting("exe_name_xedit", "Invoke xEdit as xEdit, not SSEEdit. You probably need explicit_game_arg too.", False)
         ]
 
@@ -216,103 +161,131 @@ class CleanerPlugin(mobase.IPluginTool):
         return QIcon()
 
     def setParentWidget(self, widget):
-        self.__parentWidget = widget
+        self._parent = widget
 
     def display(self):
-        
-        self.__dialog = PluginSelectWindow(self.__parentWidget)
+        self._dialog = PluginSelectWindow(self._parent)
+        self._dialog.startAction.connect(self._start)
 
-        self.__dialog.startAction.connect(self.__start)
+        plugins = self._organizer.pluginList()
+        names = plugins.pluginNames()
+        bethesda = {"Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}
+        cc_matcher = re.compile(r"cc\w{6}[0-9]{3}-", re.IGNORECASE)
 
-        pluginList = self.__organizer.pluginList()
-        pluginNames = pluginList.pluginNames()
+        clean_cc = self._organizer.pluginSetting(self.name(), "clean_cc")
+        clean_beth = self._organizer.pluginSetting(self.name(), "clean_beth")
+        clean_else = self._organizer.pluginSetting(self.name(), "clean_else")
 
-        # exclude Skyrim.esm because it should not be cleaned.
-        bethPlugins = { "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" }
-        matcher = re.compile(r"cc\w{6}[0-9]{3}-")
-        cleanCC = self.__organizer.pluginSetting(self.name(), "clean_cc")
-        cleanBeth = self.__organizer.pluginSetting(self.name(), "clean_beth")
-        cleanElse = self.__organizer.pluginSetting(self.name(), "clean_else")
-        for plugin in pluginNames:
-            if (plugin != "Skyrim.esm"):
-                pluginDefaultState = False
-                isCC = matcher.match(plugin) != None
-                isBeth = plugin in bethPlugins
+        for name in names:
+            if name == "Skyrim.esm":
+                continue
+            is_cc = bool(cc_matcher.match(name))
+            is_beth = name in bethesda
+            checked = ((clean_cc and is_cc) or (clean_beth and is_beth)
+                       or (clean_else and not is_beth and not is_cc))
+            self._dialog.addPlugin(name, plugins.priority(name), checked)
 
-                if ((cleanCC and isCC) or (cleanBeth and isBeth)):
-                    pluginDefaultState = True
-                if (isBeth == False and isCC == False and cleanElse == True):
-                    pluginDefaultState = True
-                
-                self.__dialog.addPlugin(plugin, pluginList.priority(plugin), pluginDefaultState)
-
-        if self.__organizer.pluginSetting(self.name(), "sort_by_priority"):
-            self.__dialog.sortPlugins(key=lambda tup: tup[2])
+        if self._organizer.pluginSetting(self.name(), "sort_by_priority"):
+            self._dialog.sortPlugins(key=lambda item: item[2])
         else:
-            self.__dialog.sortPlugins(key=lambda tup: tup[1])
+            self._dialog.sortPlugins(key=lambda item: item[1])
 
-        self.__dialog.open()
+        self._dialog.open()
 
-    def __start(self):
-        self.runClean(self.__dialog.getPluginList())
+    def _start(self):
+        selected = self._dialog.selectedPlugins()
+        if not selected:
+            QMessageBox.information(self._parent, "Batch Plugin Cleaner", "No plugins selected.")
+            return
 
-    def runClean(self, pluginNamesSet):
-        self.__cleaning = True
-        failed = []
-        # Change to FO4Edit or whatever for whatever version of xEdit you are using.
-        xEditPath = "xEdit" if self.__organizer.pluginSetting(self.name(), "exe_name_xedit") else "SSEEdit" 
-        cleanCount = 0
-        pluginNames = list(pluginNamesSet)
-        # sort the plugins so they are cleaned by priority
-        pluginNames.sort(key=lambda pluginName: 0 - self.__organizer.pluginList().priority(pluginName))
-        for plugin in pluginNames:
-            
-            if self.__canceled:
-                self.__canceled = False
-                break
+        xedit_path = str(self._organizer.pluginSetting(self.name(), "xedit_path")).strip()
+        python_tool = str(self._organizer.pluginSetting(self.name(), "python_tool")).strip()
 
-            profile = self.__organizer.profile()
+        if not xedit_path or not os.path.isfile(xedit_path):
+            QMessageBox.critical(
+                self._parent, "xEdit path not configured",
+                "Set the full path to SSEEdit.exe (or xEdit.exe) in the plugin settings."
+            )
+            return
+        if not python_tool:
+            QMessageBox.critical(self._parent, "Python tool not configured",
+                                 "Set the name of the MO2-registered Python executable.")
+            return
 
-            profile_path = profile.absolutePath()
-            
-            plugin_path = profile.absoluteIniFilePath("plugins.txt")
-            ini_path = profile.absoluteIniFilePath("skyrim.ini")
-            data_path = self.__organizer.managedGame().dataDirectory().absolutePath()
-            mod_path = self.__organizer.modsPath()
+        # Preserve the original descending-priority cleaning order.
+        plugin_list = self._organizer.pluginList()
+        selected.sort(key=lambda name: -plugin_list.priority(name))
 
-            args = [
-                f'-m:"{profile_path}"',
-                f'-p:"{plugin_path}"',
-                f'-d:"{data_path}"',
-                f'-i:"{ini_path}"',
-                "-quickautoclean",
-                "-autoload",
-                "-autoexit",
-                f'"{plugin}"'
-            ]
+        profile = self._organizer.profile()
+        game = self._organizer.managedGame()
+        use_xedit_mode = self._organizer.pluginSetting(self.name(), "exe_name_xedit")
 
-            exe = self.__organizer.startApplication(xEditPath, args)
-            
-            if exe != 0:
-                waitResult, exitCode = self.__organizer.waitForApplication(exe, False)
-                if not waitResult:
-                    self.__canceled = True
-                elif exitCode != 0:
-                    failed.append(plugin)
-                else:
-                    cleanCount += 1
-            else:
-                QMessageBox.critical(self.__parentWidget, f"Failed to start {xEditPath}", f"Make sure {xEditPath} is registered as a tool")
-                break
-        if len(failed) > 0:
-            msg = ""
-            for plugin in failed:
-                msg = msg + plugin + "\n"
-            QMessageBox.critical(self.__parentWidget, "Failed to clean some plugins!", msg)
-        else:
-            QMessageBox.information(self.__parentWidget, "Clean successful", f"Successfully cleaned {cleanCount} plugins")
-    
-        self.__cleaning = False
+        config = {
+            "plugins": selected,
+            "xedit_path": xedit_path,
+            "exe_mode": "xEdit" if use_xedit_mode else "SSEEdit",
+            "profile_path": profile.absolutePath(),
+            "plugins_txt": profile.absoluteIniFilePath("plugins.txt"),
+            "ini_path": profile.absoluteIniFilePath("skyrim.ini"),
+            "data_path": game.dataDirectory().absolutePath(),
+            "log_path": os.path.join(tempfile.gettempdir(), "BatchPluginCleaner.log"),
+        }
 
-def createPlugin() -> mobase.IPluginTool:
+        runner = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "BatchPluginCleanerRunner.run")
+        if not os.path.isfile(runner):
+            QMessageBox.critical(
+                self._parent, "Runner missing",
+                "BatchPluginCleanerRunner.run must be installed beside BatchPluginCleaner.py."
+            )
+            return
+
+        config_path = None
+        try:
+            fd, config_path = tempfile.mkstemp(prefix="mo2_batch_cleaner_", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(config, stream, indent=2)
+
+            # This launches Python through MO2's configured executable/VFS.
+            # The runner then starts each xEdit process sequentially.
+            args = [runner, config_path]
+            process = self._organizer.startApplication(python_tool, args)
+            if process == 0:
+                QMessageBox.critical(
+                    self._parent, "Could not start runner",
+                    f"Could not start '{python_tool}'. Register python.exe as an MO2 executable "
+                    "with that exact name."
+                )
+                return
+
+            wait_ok, exit_code = self._organizer.waitForApplication(process, False)
+            if not wait_ok:
+                QMessageBox.warning(
+                    self._parent, "Runner stopped",
+                    "The runner was interrupted or could not be monitored. Check the cleaner log."
+                )
+                return
+
+            if exit_code != 0:
+                QMessageBox.critical(
+                    self._parent, "Batch cleaning failed",
+                    "The runner reported an error. Check the log at:\n" + config["log_path"]
+                )
+                return
+
+            QMessageBox.information(
+                self._parent, "Batch cleaning finished",
+                f"Runner completed the selected batch.\nLog:\n{config['log_path']}"
+            )
+        except Exception as exc:
+            QMessageBox.critical(self._parent, "Batch Plugin Cleaner error", str(exc))
+        finally:
+            if config_path and os.path.exists(config_path):
+                try:
+                    os.remove(config_path)
+                except OSError:
+                    pass
+
+
+def createPlugin() -> mobase.IPlugin:
     return CleanerPlugin()
