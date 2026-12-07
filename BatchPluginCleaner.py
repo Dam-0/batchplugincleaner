@@ -121,7 +121,7 @@ class CleanerPlugin(mobase.IPluginTool):
         self.__cleaning = False
 
     def init(self, organizer: mobase.IOrganizer) -> bool:
-        self.__organizer = organizer
+        self._organizer = organizer
         return True
 
     def name(self):
